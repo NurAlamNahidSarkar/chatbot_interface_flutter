@@ -1,0 +1,362 @@
+import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
+import 'package:vapinew/vapinew.dart';
+import 'dart:convert';
+import 'dart:async';
+
+void main() {
+  runApp(const MGIApp());
+}
+
+class MGIApp extends StatelessWidget {
+  const MGIApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData(
+        primaryColor: const Color(0xFFE31E24),
+        fontFamily: 'Segoe UI',
+      ),
+      home: const AuthScreen(),
+    );
+  }
+}
+
+class AuthScreen extends StatefulWidget {
+  const AuthScreen({super.key});
+
+  @override
+  State<AuthScreen> createState() => _AuthScreenState();
+}
+
+class _AuthScreenState extends State<AuthScreen> {
+  final TextEditingController _phoneController = TextEditingController();
+  final ScrollController _scrollController = ScrollController();
+
+  // Vapi Configuration
+  final vapi = Vapi('7febb547-f9a1-4dbd-a9f4-3b1bcd34e4b9');
+  final String assistantId = 'e58b186c-9015-4dc4-bb07-c8107079a684';
+
+  bool _isLoading = false;
+  bool _isVerified = false;
+  String _userName = "";
+  String _errorMessage = "";
+
+  final List<Map<String, dynamic>> _chatHistory = [];
+
+  @override
+  void initState() {
+    super.initState();
+
+    vapi.onEvent.listen((event) {
+      // 1. Handle when the call ends
+      if (event.label == "call-end") {
+        setState(() {
+          _isVerified = false;
+          _phoneController.clear();
+          _chatHistory.clear();
+        });
+      }
+
+      // 2. Handle Live Transcription Messages safely
+      if (event.label == "message") {
+        try {
+          // Print the raw data to console for debugging
+          print("🔔 RAW VAPI MESSAGE: ${event.value}");
+
+          Map<String, dynamic> messageMap;
+
+          // Check if Vapi sent a JSON string or a Map, and convert it safely
+          if (event.value is String) {
+            messageMap = jsonDecode(event.value);
+          } else if (event.value is Map) {
+            messageMap = Map<String, dynamic>.from(event.value);
+          } else {
+            return; // If it's something else entirely, ignore it
+          }
+
+          // Sometimes Vapi nests the data inside another 'message' key
+          final data = messageMap.containsKey('message') ? messageMap['message'] : messageMap;
+
+          // Check if it is a transcript
+          if (data['type'] == 'transcript') {
+
+            // Only show the final completed sentence (ignore partial typing)
+            if (data['transcriptType'] == 'final') {
+              setState(() {
+                _chatHistory.add({
+                  'role': data['role'] ?? 'agent',
+                  'transcript': data['transcript'] ?? '',
+                });
+              });
+
+              // Scroll to the bottom of the chat box automatically
+              Future.delayed(const Duration(milliseconds: 100), () {
+                if (_scrollController.hasClients) {
+                  _scrollController.animateTo(
+                    _scrollController.position.maxScrollExtent,
+                    duration: const Duration(milliseconds: 300),
+                    curve: Curves.easeOut,
+                  );
+                }
+              });
+            }
+          }
+        } catch (e) {
+          print("⚠️ Error parsing Vapi message: $e");
+        }
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _phoneController.dispose();
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  void _startVapiCall(String name, String id) {
+    vapi.start(
+      assistantId: assistantId,
+      assistantOverrides: {
+        'variableValues': {
+          'customerName': name,
+          'memberRegId': id,
+        }
+      },
+    );
+  }
+
+  Future<void> verifyNumber() async {
+    final phone = _phoneController.text.trim();
+
+    if (phone.length != 11) {
+      setState(() => _errorMessage = "Please enter an 11-digit number.");
+      return;
+    }
+
+    setState(() {
+      _isLoading = true;
+      _errorMessage = "";
+    });
+
+    try {
+      final response = await http.post(
+        Uri.parse('https://ai-agent.upstra.com/webhook/92605bbd-0f12-477c-8659-1fc6032f9144'),
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({"action": "verify_user", "phone": phone}),
+      );
+
+      print("N8N STATUS CODE: ${response.statusCode}");
+      print("N8N RESPONSE: ${response.body}");
+
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body);
+
+        if (data != null && data['allowed'] == true) {
+          setState(() {
+            _userName = (data['name'] ?? "Valued Customer").toString().replaceAll(RegExp(r'[={}$]'), "").trim();
+            _isVerified = true;
+            _isLoading = false;
+          });
+
+          Timer(const Duration(milliseconds: 1500), () {
+            _startVapiCall(_userName, data['id'].toString());
+          });
+        } else {
+          throw Exception("Not Registered");
+        }
+      } else {
+        throw Exception("Server Error: ${response.statusCode}");
+      }
+    } catch (e) {
+      print("ACTUAL ERROR CAUSING FAILURE: $e");
+
+      setState(() {
+        _isLoading = false;
+        _errorMessage = "Verification failed. Check the debug console.";
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: const Color(0xFFF5F7FA),
+      body: Center(
+        child: Container(
+          width: MediaQuery.of(context).size.width * 0.9,
+          constraints: const BoxConstraints(maxWidth: 400),
+          padding: const EdgeInsets.all(32),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(30),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.1),
+                blurRadius: 50,
+                offset: const Offset(0, 20),
+              )
+            ],
+          ),
+          child: AnimatedSwitcher(
+            duration: const Duration(milliseconds: 500),
+            child: _isVerified ? _buildSuccessUI() : _buildAuthUI(),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildAuthUI() {
+    return Column(
+      key: const ValueKey(1),
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const Text("MGI", style: TextStyle(color: Color(0xFFE31E24), fontSize: 32, fontWeight: FontWeight.bold)),
+        const SizedBox(height: 10),
+        const Text("Enter your 11-digit registered number", textAlign: TextAlign.center),
+        const SizedBox(height: 20),
+        TextField(
+          controller: _phoneController,
+          keyboardType: TextInputType.phone,
+          maxLength: 11,
+          textAlign: TextAlign.center,
+          style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
+          decoration: InputDecoration(
+            hintText: "017XXXXXXXX",
+            counterText: "",
+            border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+          ),
+        ),
+        if (_errorMessage.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 10),
+            child: Text(_errorMessage, style: const TextStyle(color: Colors.red, fontWeight: FontWeight.bold, fontSize: 12)),
+          ),
+        const SizedBox(height: 20),
+        SizedBox(
+          width: double.infinity,
+          height: 55,
+          child: ElevatedButton(
+            onPressed: _isLoading ? null : verifyNumber,
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFFE31E24),
+              foregroundColor: Colors.white,
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(30)),
+            ),
+            child: _isLoading
+                ? const CircularProgressIndicator(color: Colors.white)
+                : const Text("Verify Number", style: TextStyle(fontWeight: FontWeight.bold)),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildSuccessUI() {
+    return Column(
+      key: const ValueKey(2),
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text("Hello, $_userName", style: const TextStyle(fontSize: 24, fontWeight: FontWeight.bold)),
+        const SizedBox(height: 15),
+        const PulsingText(text: "Assistant is ready..."),
+        const SizedBox(height: 20),
+
+        // Live Transcription Box
+        Container(
+          height: 140,
+          width: double.infinity,
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: const Color(0xFFF9F9F9),
+            borderRadius: BorderRadius.circular(15),
+            border: Border.all(color: Colors.grey.shade200),
+          ),
+          child: _chatHistory.isEmpty
+              ? const Align(
+            alignment: Alignment.topLeft,
+            child: Text(
+              "Conversation will appear here...",
+              style: TextStyle(fontStyle: FontStyle.italic, color: Colors.grey, fontSize: 13),
+            ),
+          )
+              : ListView.builder(
+            controller: _scrollController,
+            itemCount: _chatHistory.length,
+            itemBuilder: (context, index) {
+              final chat = _chatHistory[index];
+              final isUser = chat['role'] == 'user';
+
+              return Padding(
+                padding: const EdgeInsets.only(bottom: 8.0),
+                child: RichText(
+                  text: TextSpan(
+                    children: [
+                      TextSpan(
+                        text: isUser ? "You: " : "Agent: ",
+                        style: TextStyle(
+                          fontWeight: FontWeight.bold,
+                          fontSize: 13,
+                          color: isUser ? const Color(0xFFE31E24) : Colors.grey.shade700,
+                        ),
+                      ),
+                      TextSpan(
+                        text: chat['transcript'],
+                        style: const TextStyle(color: Colors.black87, fontSize: 13, height: 1.3),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+
+        const SizedBox(height: 25),
+        IconButton(
+          icon: const Icon(Icons.call_end, color: Colors.red, size: 45),
+          onPressed: () => vapi.stop(),
+        )
+      ],
+    );
+  }
+}
+
+class PulsingText extends StatefulWidget {
+  final String text;
+  const PulsingText({super.key, required this.text});
+
+  @override
+  State<PulsingText> createState() => _PulsingTextState();
+}
+
+class _PulsingTextState extends State<PulsingText> with SingleTickerProviderStateMixin {
+  late AnimationController _controller;
+  late Animation<double> _animation;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(vsync: this, duration: const Duration(milliseconds: 1500))..repeat(reverse: true);
+    _animation = Tween<double>(begin: 0.5, end: 1.0).animate(_controller);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FadeTransition(
+      opacity: _animation,
+      child: Text(widget.text, style: const TextStyle(color: Color(0xFFE31E24), fontWeight: FontWeight.bold)),
+    );
+  }
+}
